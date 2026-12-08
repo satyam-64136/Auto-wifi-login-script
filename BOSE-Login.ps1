@@ -6,8 +6,8 @@
 param([switch]$Watch)
 
 # ====== EDIT THESE ======
-$Username = "1000028314"
-$Password = "Satyam@56"
+$Username = ""
+$Password = ""
 $Ssid     = "BOSE"
 $Portal   = "https://172.16.30.200:8090"
 # ========================
