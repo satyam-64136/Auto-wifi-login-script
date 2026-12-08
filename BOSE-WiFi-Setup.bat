@@ -1,7 +1,7 @@
 @echo off
 title BOSE Wi-Fi Auto Login
-powershell -NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -Command "try { & ([ScriptBlock]::Create(((Get-Content -LiteralPath '%~f0' -Raw) -split '::PS(?:BEGIN)')[1])) } catch { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'BOSE Wi-Fi Setup error') }"
-exit /b
+start "" conhost.exe --headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -Command "try { & ([ScriptBlock]::Create(((Get-Content -LiteralPath '%~f0' -Raw) -split '::PS(?:BEGIN)')[1])) } catch { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'BOSE Wi-Fi Setup error') }"
+exit
 ::PSBEGIN
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xml, System.Drawing, System.Windows.Forms
 
@@ -137,14 +137,6 @@ $global:w.Add_ContentRendered({
 [void]$global:w.ShowDialog()
 '@
 
-$global:VbsScript = @'
-Set sh = CreateObject("WScript.Shell")
-folder = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
-extra = ""
-If WScript.Arguments.Count > 0 Then extra = " -Manual"
-sh.Run "powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & folder & "\login.ps1""" & extra, 0, False
-'@
-
 $global:UninstallBat = @'
 @echo off
 schtasks /Delete /TN "BOSE WiFi Auto Login" /F >nul 2>&1
@@ -225,12 +217,14 @@ function global:Do-Install($user, $sec, $shortcut) {
     New-Object System.Management.Automation.PSCredential -ArgumentList $user, $sec | Export-Clixml -Path (Join-Path $dir 'creds.xml')
 
     Set-Content -Path (Join-Path $dir 'login.ps1') -Value $global:LoginScript -Encoding UTF8
-    Set-Content -Path (Join-Path $dir 'run.vbs') -Value $global:VbsScript -Encoding ASCII
+    Remove-Item (Join-Path $dir 'run.vbs') -Force -ErrorAction SilentlyContinue
     Set-Content -Path (Join-Path $dir 'Uninstall.bat') -Value $global:UninstallBat -Encoding ASCII
     Save-Ico $global:IconBytes (Join-Path $dir 'icon.ico')
 
     $me = "$env:USERDOMAIN\$env:USERNAME"
-    $vbsPath = Join-Path $dir 'run.vbs'
+    $loginPath = Join-Path $dir 'login.ps1'
+    $hl  = "--headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File `"$loginPath`""
+    $hlx = [System.Security.SecurityElement]::Escape($hl)
     $xml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -269,8 +263,8 @@ function global:Do-Install($user, $sec, $shortcut) {
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>wscript.exe</Command>
-      <Arguments>//B //Nologo "$vbsPath"</Arguments>
+      <Command>conhost.exe</Command>
+      <Arguments>$hlx</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -281,8 +275,8 @@ function global:Do-Install($user, $sec, $shortcut) {
     if ($shortcut) {
         $ws = New-Object -ComObject WScript.Shell
         $lnk = $ws.CreateShortcut($lnkPath)
-        $lnk.TargetPath = 'wscript.exe'
-        $lnk.Arguments = "//B //Nologo `"$vbsPath`" manual"
+        $lnk.TargetPath = 'conhost.exe'
+        $lnk.Arguments = "$hl -Manual"
         $lnk.IconLocation = (Join-Path $dir 'icon.ico') + ',0'
         $lnk.Description = 'Log in to BOSE Wi-Fi'
         $lnk.Save()
@@ -474,8 +468,8 @@ $global:ui.BtnUninstall.Add_Click({
 })
 
 $global:ui.BtnTest.Add_Click({
-    $vbsPath = Join-Path $global:Dir 'run.vbs'
-    Start-Process -FilePath 'wscript.exe' -ArgumentList "//B //Nologo `"$vbsPath`" manual"
+    $loginPath = Join-Path $global:Dir 'login.ps1'
+    Start-Process -FilePath 'conhost.exe' -ArgumentList "--headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File `"$loginPath`" -Manual"
 })
 
 # Already installed? Offer update / uninstall.
