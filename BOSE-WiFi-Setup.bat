@@ -4,7 +4,9 @@ set "BOSE_SELF=%~f0"
 start "" conhost.exe --headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -Command "try { & ([ScriptBlock]::Create(((Get-Content -LiteralPath $env:BOSE_SELF -Raw) -split '::PS(?:BEGIN)')[1])) } catch { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'BOSE Wi-Fi Setup error') }"
 exit
 ::PSBEGIN
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xml, System.Drawing, System.Windows.Forms
+$global:Sw = [System.Diagnostics.Stopwatch]::StartNew()
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+$global:Tm = @{ assemblies = $global:Sw.ElapsedMilliseconds }
 
 $global:Dir      = Join-Path $env:LOCALAPPDATA 'BOSE-WiFi-Login'
 $global:TaskName = 'BOSE WiFi Auto Login'
@@ -17,7 +19,7 @@ $global:InstallWarn = ''
 # Files that get installed on the friend's laptop
 # ---------------------------------------------------------------------------
 $global:LoginScript = @'
-param([switch]$Manual, [string]$ResultFile)
+param([switch]$Manual, [switch]$Startup, [string]$ResultFile)
 
 $global:PortalHost = '172.16.30.200'
 $global:PortalPort = 8090
@@ -125,7 +127,7 @@ function global:Get-StoredCredential {
     return (Import-Clixml (Join-Path $global:Here 'creds.xml'))
 }
 
-function global:Invoke-Main([bool]$IsManual) {
+function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
     try {
         if (Test-Internet) {
             Clear-Paused
@@ -136,15 +138,23 @@ function global:Invoke-Main([bool]$IsManual) {
         }
 
         # Right after joining the network the portal may need a few seconds to answer
-        $tries = 5
-        if ($IsManual) { $tries = 2 }
+        # (at sign-in the Wi-Fi can take a minute to connect, so startup mode waits much longer)
+        if ($Tries -le 0) { $Tries = 5; if ($IsManual) { $Tries = 2 } }
         $reach = $false
-        for ($i = 0; $i -lt $tries; $i++) {
+        $waited = $false
+        for ($i = 0; $i -lt $Tries; $i++) {
             if (Test-Portal) { $reach = $true; break }
-            if ($i -lt ($tries - 1)) { Start-Sleep -Seconds 3 }
+            $waited = $true
+            if ($i -lt ($Tries - 1)) { Start-Sleep -Seconds 3 }
         }
         if (-not $reach) {
             return (New-Result $false 'info' 'Hostel network not found' 'Cannot reach the login page. Connect to the hostel Wi-Fi first, then try again.')
+        }
+
+        # Someone else (e.g. the 5-minute task) may have logged in while we were waiting
+        if ($waited -and (Test-Internet)) {
+            Clear-Paused
+            return (New-Result $true 'ok' 'Already online' 'Your internet is working.')
         }
 
         $cred = Get-StoredCredential
@@ -183,11 +193,23 @@ if ($ResultFile) {
     exit
 }
 
-# Quiet background mode (startup, network change, every 5 minutes)
-if (-not $Manual) { [void](Invoke-Main $false); exit }
+# Quiet background mode: -Startup (at sign-in, waits up to ~75 s for the Wi-Fi) or the 5-minute / network-change task
+if (-not $Manual) {
+    if ($Startup) { [void](Invoke-Main $false 25) } else { [void](Invoke-Main $false) }
+    exit
+}
 
 # ---- Manual mode: smooth popup window (the work runs in a helper process) ----
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Xml
+# Start the helper NOW, so the login runs while this window is still loading
+$global:tmp = Join-Path $env:TEMP ('bose-login-' + [guid]::NewGuid().ToString('N') + '.json')
+$global:proc = $null
+$global:startErr = $null
+try {
+    $conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
+    $argLine = "--headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File `"$($global:Self)`" -ResultFile `"$($global:tmp)`""
+    $global:proc = Start-Process -FilePath $conhost -ArgumentList $argLine -PassThru
+} catch { $global:startErr = $_.Exception.Message }
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 $xaml = @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -311,8 +333,13 @@ function global:Wa($target, $prop, $from, $to, $ms, $delay, $ease) {
 }
 
 function global:Close-Smooth {
-    $a = Wa $global:w ([System.Windows.UIElement]::OpacityProperty) $null 0 180 0 $null
-    if ($a) { $a.Add_Completed({ $global:w.Close() }) } else { $global:w.Close() }
+    if ($global:Closing) { return }
+    $global:Closing = $true
+    [void](Wa $global:w ([System.Windows.UIElement]::OpacityProperty) $null 0 150 0 $null)
+    $global:clT = New-Object System.Windows.Threading.DispatcherTimer
+    $global:clT.Interval = [TimeSpan]::FromMilliseconds(170)
+    $global:clT.Add_Tick({ $global:clT.Stop(); try { $global:w.Close() } catch { } })
+    $global:clT.Start()
 }
 
 function global:Show-Result($r) {
@@ -375,14 +402,8 @@ $global:w.Add_ContentRendered({
         $global:wi.SpinRot.BeginAnimation([System.Windows.Media.RotateTransform]::AngleProperty, $spin)
     } catch { }
 
-    # Start the helper process that does the actual login
-    $global:tmp = Join-Path $env:TEMP ('bose-login-' + [guid]::NewGuid().ToString('N') + '.json')
-    $conhost = Join-Path $env:WINDIR 'System32\conhost.exe'
-    try {
-        $argLine = "--headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File `"$($global:Self)`" -ResultFile `"$($global:tmp)`""
-        $global:proc = Start-Process -FilePath $conhost -ArgumentList $argLine -PassThru
-    } catch {
-        Show-Result @{ ok = $false; state = 'bad'; title = 'Could not start'; msg = $_.Exception.Message }
+    if ($global:startErr) {
+        Show-Result @{ ok = $false; state = 'bad'; title = 'Could not start'; msg = $global:startErr }
         return
     }
     $global:ticks = 0
@@ -409,13 +430,14 @@ $global:w.Add_ContentRendered({
     $global:poll.Start()
 })
 [void]$global:w.ShowDialog()
+exit
 '@
 
 $global:UninstallBat = @'
 @echo off
 schtasks /Delete /TN "BOSE WiFi Auto Login" /F >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v BOSEWiFiLogin /f >nul 2>&1
-powershell -NoProfile -Command "Remove-Item ([Environment]::GetFolderPath('Desktop') + '\BOSE WiFi Login.lnk') -ErrorAction SilentlyContinue"
+powershell -NoProfile -Command "Remove-Item ([Environment]::GetFolderPath('Desktop') + '\BOSE WiFi Login.lnk') -ErrorAction SilentlyContinue; Remove-Item ([Environment]::GetFolderPath('Startup') + '\BOSE WiFi Auto Login.lnk') -ErrorAction SilentlyContinue"
 echo BOSE Wi-Fi Auto Login has been removed.
 (goto) 2>nul & rmdir /s /q "%~dp0"
 '@
@@ -424,6 +446,7 @@ echo BOSE Wi-Fi Auto Login has been removed.
 # Helpers
 # ---------------------------------------------------------------------------
 function global:New-AppBitmap {
+    Add-Type -AssemblyName System.Drawing
     $s = 256
     $bmp = New-Object System.Drawing.Bitmap -ArgumentList $s, $s, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -521,8 +544,14 @@ function global:Shake {
 }
 
 function global:Close-Smooth {
-    $a = Anim $global:win ([System.Windows.UIElement]::OpacityProperty) $null 0 170 0 $null
-    if ($a) { $a.Add_Completed({ $global:win.Close() }) } else { $global:win.Close() }
+    if ($global:Closing) { return }
+    $global:Closing = $true
+    [void](Anim $global:win ([System.Windows.UIElement]::OpacityProperty) $null 0 150 0 $null)
+    # Close on a plain timer: an animation's Completed callback is not reliable from PowerShell
+    $global:clT = New-Object System.Windows.Threading.DispatcherTimer
+    $global:clT.Interval = [TimeSpan]::FromMilliseconds(170)
+    $global:clT.Add_Tick({ $global:clT.Stop(); try { $global:win.Close() } catch { } })
+    $global:clT.Start()
 }
 
 # One Wi-Fi arc: dim -> bright three times, then stays bright
@@ -553,12 +582,12 @@ function global:Play-Intro {
     try {
         $op  = [System.Windows.UIElement]::OpacityProperty
         $out = New-Ease 'CubicEase' 'EaseOut'
-        $a = Anim $global:win $op 0 1 240 0 $null
+        $a = Anim $global:win $op 0 1 180 0 $null
         if (-not $a) { $global:win.Opacity = 1 }
-        [void](Anim $global:ui.CardShift ([System.Windows.Media.TranslateTransform]::YProperty) 16 0 380 0 $out)
+        [void](Anim $global:ui.CardShift ([System.Windows.Media.TranslateTransform]::YProperty) 16 0 300 0 $out)
         foreach ($item in $global:Stagger) {
-            [void](Anim $item.El $op 0 1 320 (100 + 50 * $item.I) $null)
-            [void](Anim $item.Tt ([System.Windows.Media.TranslateTransform]::YProperty) 12 0 400 (100 + 50 * $item.I) $out)
+            [void](Anim $item.El $op 0 1 260 (30 + 30 * $item.I) $null)
+            [void](Anim $item.Tt ([System.Windows.Media.TranslateTransform]::YProperty) 12 0 320 (30 + 30 * $item.I) $out)
         }
         $i = 0
         foreach ($n in 'Arc1','Arc2','Arc3') { Pulse $global:ui[$n] (120 + 180 * $i); $i++ }
@@ -626,7 +655,7 @@ function global:Show-Done($title, $text, $showTest) {
 $global:Worker = {
     param($action, $p)
     $ErrorActionPreference = 'Stop'
-    $res = @{ ok = $true; warn = ''; error = '' }
+    $res = @{ ok = $true; warn = ''; error = ''; task = $false; startup = $false }
     try {
         $dir = $p.Dir
         $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'BOSE WiFi Login.lnk'
@@ -650,8 +679,23 @@ $global:Worker = {
             $me  = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
             $mex = [System.Security.SecurityElement]::Escape($me)
 
-            # Start at every sign-in (no admin rights needed)
-            Set-ItemProperty -Path $p.RunKey -Name $p.RunName -Value ('"' + $p.Conhost + '" ' + $hl)
+            # Start at every sign-in: a shortcut in the Startup folder. It appears in
+            # Settings > Apps > Startup as "BOSE WiFi Auto Login" and needs no admin rights.
+            $startDir = [Environment]::GetFolderPath('Startup')
+            $startLnk = Join-Path $startDir 'BOSE WiFi Auto Login.lnk'
+            New-Item -ItemType Directory -Force -Path $startDir | Out-Null
+            $wsh = New-Object -ComObject WScript.Shell
+            $sl = $wsh.CreateShortcut($startLnk)
+            $sl.TargetPath = $p.Conhost
+            $sl.Arguments = "$hl -Startup"
+            $sl.IconLocation = (Join-Path $dir 'icon.ico') + ',0'
+            $sl.Description = 'Logs in to the hostel Wi-Fi automatically'
+            $sl.WindowStyle = 7
+            $sl.Save()
+            if (-not (Test-Path $startLnk)) { throw 'Could not create the startup entry.' }
+            $res.startup = $true
+            # remove the old registry startup entry from earlier versions (it would run a second copy)
+            Remove-ItemProperty -Path $p.RunKey -Name $p.RunName -ErrorAction SilentlyContinue
 
             # Start when a network connects, and every 5 minutes (catches portal time-outs)
             $xml = @"
@@ -696,6 +740,7 @@ $global:Worker = {
 "@
             try {
                 Register-ScheduledTask -TaskName $p.TaskName -Xml $xml -Force | Out-Null
+                $res.task = [bool](Get-ScheduledTask -TaskName $p.TaskName -ErrorAction SilentlyContinue)
             } catch {
                 $res.warn = 'Windows would not allow the background reconnect task on this laptop, so auto login runs when you sign in. If you ever lose connection, use the desktop shortcut.'
             }
@@ -714,6 +759,7 @@ $global:Worker = {
         } else {
             Unregister-ScheduledTask -TaskName $p.TaskName -Confirm:$false -ErrorAction SilentlyContinue
             Remove-ItemProperty -Path $p.RunKey -Name $p.RunName -ErrorAction SilentlyContinue
+            Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'BOSE WiFi Auto Login.lnk') -Force -ErrorAction SilentlyContinue
             Remove-Item $lnkPath -Force -ErrorAction SilentlyContinue
             Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -778,7 +824,7 @@ function global:Finish-Work($action, $res) {
     Write-Log ("work finished: {0} ok={1} error=[{2}] warn=[{3}]" -f $action, $res.ok, $res.error, $res.warn)
     if ($res.ok) {
         if ($action -eq 'install') {
-            $msg = 'You will now be logged in automatically whenever you connect to the hostel Wi-Fi. If you ever get disconnected, use the BOSE WiFi Login shortcut on your desktop.'
+            $msg = 'It will now log you in automatically every time you start the laptop and whenever you connect to the hostel Wi-Fi. You can see it under Settings > Apps > Startup as BOSE WiFi Auto Login. If you ever get disconnected, use the BOSE WiFi Login shortcut on your desktop.'
             if ($res.warn) { $msg = $msg + "`n`nNote: " + $res.warn }
             Show-Done 'All set!' $msg $true
         } else {
@@ -1081,14 +1127,21 @@ $xaml = @'
 '@
 
 $global:win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader ([xml]$xaml)))
+$global:Tm.xaml = $global:Sw.ElapsedMilliseconds
 $global:ui = @{}
 foreach ($n in 'Header','Sub','User','Pass','ChkShortcut','Err','BtnInstall','BtnUninstall','BtnClose','FormPanel','DonePanel','DoneTitle','DoneText','BtnTest','BtnDone','CardShift','LogoGlow','Arc1','Arc2','Arc3','BadgeScale','Ring','RingScale') {
     $global:ui[$n] = $global:win.FindName($n)
 }
 
-$global:IconBytes = Get-PngBytes (New-AppBitmap)
-$global:IcoBytes  = Get-IcoBytes $global:IconBytes
-$global:win.Icon  = ConvertTo-ImageSource $global:IconBytes
+# The icon is drawn just after the window appears (keeps startup fast)
+$global:IconBytes = $null
+$global:IcoBytes  = $null
+function global:Ensure-Icon {
+    if ($global:IcoBytes) { return }
+    $global:IconBytes = Get-PngBytes (New-AppBitmap)
+    $global:IcoBytes  = Get-IcoBytes $global:IconBytes
+    try { $global:win.Icon = ConvertTo-ImageSource $global:IconBytes } catch { }
+}
 
 # A problem inside any handler must never freeze the window: log it and carry on
 $global:win.Dispatcher.Add_UnhandledException({
@@ -1101,8 +1154,17 @@ $global:ui.Header.Add_MouseLeftButtonDown({ try { $global:win.DragMove() } catch
 $global:ui.BtnClose.Add_Click({ Close-Smooth })
 $global:ui.BtnDone.Add_Click({ Close-Smooth })
 $global:win.Add_ContentRendered({
+    $global:Tm.shown = $global:Sw.ElapsedMilliseconds
     try { [void]$global:ui.User.Focus() } catch { }
     Play-Intro
+    $global:icT = New-Object System.Windows.Threading.DispatcherTimer
+    $global:icT.Interval = [TimeSpan]::FromMilliseconds(60)
+    $global:icT.Add_Tick({
+        $global:icT.Stop()
+        try { Ensure-Icon } catch { Write-Log ('icon failed: ' + $_.Exception.Message) }
+        Write-Log ('startup ms: assemblies={0} xaml={1} window-shown={2} icon-ready={3}' -f $global:Tm.assemblies, $global:Tm.xaml, $global:Tm.shown, $global:Sw.ElapsedMilliseconds)
+    })
+    $global:icT.Start()
 })
 
 $global:ui.BtnInstall.Add_Click({
@@ -1120,6 +1182,7 @@ $global:ui.BtnInstall.Add_Click({
         $global:ui.BtnInstall.IsEnabled = $false
         $global:ui.BtnUninstall.IsEnabled = $false
         $global:ui.BtnInstall.Content = 'Installing'
+        Ensure-Icon
         Start-Work 'install' @{
             Dir       = $global:Dir
             User      = $u
@@ -1180,10 +1243,13 @@ $global:ui.BtnTest.Add_Click({
 })
 
 # Already installed? (registry only: instant, unlike asking Task Scheduler)
+$hasStartup = $false
+try { $hasStartup = Test-Path (Join-Path ([Environment]::GetFolderPath('Startup')) 'BOSE WiFi Auto Login.lnk') } catch { }
 $existing = $null
 try { $existing = Get-ItemProperty -Path $global:RunKey -Name $global:RunName -ErrorAction Stop } catch { }
-if ($existing) {
-    $global:ui.Sub.Text = 'Already installed. Update your login or uninstall.'
+if ($hasStartup -or $existing) {
+    if ($hasStartup) { $global:ui.Sub.Text = 'Installed and set to start with Windows. Update your login or uninstall.' }
+    else { $global:ui.Sub.Text = 'Installed, but not set to start with Windows. Press Update to fix that.' }
     $global:ui.BtnInstall.Content = 'Update my login'
     $global:ui.BtnUninstall.Visibility = 'Visible'
 }
@@ -1210,3 +1276,7 @@ try {
 
 Write-Log 'setup window opened'
 [void]$global:win.ShowDialog()
+# Let an install that is still running finish, then end the process so no PowerShell icon lingers
+try { if ($global:Job -and -not $global:Job.H.IsCompleted) { [void]$global:Job.H.AsyncWaitHandle.WaitOne(30000) } } catch { }
+Write-Log 'setup window closed'
+exit
