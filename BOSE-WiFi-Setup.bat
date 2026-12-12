@@ -127,6 +127,17 @@ function global:Get-StoredCredential {
     return (Import-Clixml (Join-Path $global:Here 'creds.xml'))
 }
 
+# Small run log next to this script, so it is possible to see what happened at sign-in:
+#   Get-Content "$env:LOCALAPPDATA\BOSE-WiFi-Login\run.log" -Tail 20
+function global:Write-RunLog($msg) {
+    try {
+        $f = Join-Path $global:Here 'run.log'
+        Add-Content -Path $f -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
+        $lines = @(Get-Content -Path $f -ErrorAction SilentlyContinue)
+        if ($lines.Count -gt 300) { $lines | Select-Object -Last 150 | Set-Content -Path $f }
+    } catch { }
+}
+
 function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
     try {
         if (Test-Internet) {
@@ -187,6 +198,7 @@ function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
 # Helper mode used by the popup: do the work, write the answer to a file, exit.
 if ($ResultFile) {
     $r = Invoke-Main $true
+    Write-RunLog ("manual run: {0} - {1}" -f $r.title, $r.msg)
     $json = $r | ConvertTo-Json -Compress
     Set-Content -Path ($ResultFile + '.tmp') -Value $json -Encoding UTF8
     Move-Item -Path ($ResultFile + '.tmp') -Destination $ResultFile -Force
@@ -195,7 +207,14 @@ if ($ResultFile) {
 
 # Quiet background mode: -Startup (at sign-in, waits up to ~75 s for the Wi-Fi) or the 5-minute / network-change task
 if (-not $Manual) {
-    if ($Startup) { [void](Invoke-Main $false 25) } else { [void](Invoke-Main $false) }
+    if ($Startup) {
+        Write-RunLog 'sign-in run started (waits up to ~75 s for the hostel network)'
+        $r = Invoke-Main $false 25
+        Write-RunLog ("sign-in run finished: {0} - {1}" -f $r.title, $r.msg)
+    } else {
+        $r = Invoke-Main $false
+        if ($r.title -ne 'Already online') { Write-RunLog ("background run: {0} - {1}" -f $r.title, $r.msg) }
+    }
     exit
 }
 
@@ -442,6 +461,15 @@ echo BOSE Wi-Fi Auto Login has been removed.
 (goto) 2>nul & rmdir /s /q "%~dp0"
 '@
 
+# Startup launcher: the Startup-folder shortcut points at THIS script (not at conhost.exe),
+# so Windows lists it as "BOSE WiFi Auto Login". It starts the hidden login and closes at once.
+$global:StartCmd = @'
+@echo off
+rem Starts BOSE Wi-Fi Auto Login at sign-in without showing a window.
+start "" /min "%SystemRoot%\System32\conhost.exe" --headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0login.ps1" -Startup
+exit
+'@
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -685,9 +713,12 @@ $global:Worker = {
             $startLnk = Join-Path $startDir 'BOSE WiFi Auto Login.lnk'
             New-Item -ItemType Directory -Force -Path $startDir | Out-Null
             $wsh = New-Object -ComObject WScript.Shell
+            $cmdPath = Join-Path $dir 'BOSE WiFi Auto Login.cmd'
+            Set-Content -Path $cmdPath -Value $p.StartCmd -Encoding ASCII
             $sl = $wsh.CreateShortcut($startLnk)
-            $sl.TargetPath = $p.Conhost
-            $sl.Arguments = "$hl -Startup"
+            $sl.TargetPath = $cmdPath
+            $sl.Arguments = ''
+            $sl.WorkingDirectory = $dir
             $sl.IconLocation = (Join-Path $dir 'icon.ico') + ',0'
             $sl.Description = 'Logs in to the hostel Wi-Fi automatically'
             $sl.WindowStyle = 7
@@ -824,7 +855,7 @@ function global:Finish-Work($action, $res) {
     Write-Log ("work finished: {0} ok={1} error=[{2}] warn=[{3}]" -f $action, $res.ok, $res.error, $res.warn)
     if ($res.ok) {
         if ($action -eq 'install') {
-            $msg = 'It will now log you in automatically every time you start the laptop and whenever you connect to the hostel Wi-Fi. You can see it under Settings > Apps > Startup as BOSE WiFi Auto Login. If you ever get disconnected, use the BOSE WiFi Login shortcut on your desktop.'
+            $msg = 'It will now log you in automatically every time you start the laptop and whenever you connect to the hostel Wi-Fi. If you ever get disconnected, use the BOSE WiFi Login shortcut on your desktop.'
             if ($res.warn) { $msg = $msg + "`n`nNote: " + $res.warn }
             Show-Done 'All set!' $msg $true
         } else {
@@ -1190,6 +1221,7 @@ $global:ui.BtnInstall.Add_Click({
             Shortcut  = [bool]$global:ui.ChkShortcut.IsChecked
             LoginText = $global:LoginScript
             UninText  = $global:UninstallBat
+            StartCmd  = $global:StartCmd
             IcoBytes  = $global:IcoBytes
             Conhost   = $global:Conhost
             RunKey    = $global:RunKey
