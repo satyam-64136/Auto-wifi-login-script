@@ -1,0 +1,10 @@
+# Old first-version files that contain a real password in plain text. Never commit these.
+BOSE-Login.ps1
+BOSE-Startup.vbs
+BOSE-Login-Now.bat
+
+# Files created on a laptop when the tool is installed or run
+creds.xml
+run.log
+paused.txt
+*.log
