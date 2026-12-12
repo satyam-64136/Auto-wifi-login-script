@@ -138,13 +138,19 @@ function global:Write-RunLog($msg) {
     } catch { }
 }
 
-function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
+$global:TraceOn = $false
+function global:Write-Trace($m) { if ($global:TraceOn) { Write-RunLog $m } }
+
+function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0, [bool]$AtSignIn = $false) {
     try {
         if (Test-Internet) {
+            Write-Trace 'internet already working, nothing to do'
             Clear-Paused
             return (New-Result $true 'ok' 'Already online' 'Your internet is working.')
         }
-        if ((-not $IsManual) -and (Test-Paused)) {
+        # A sign-in run (once per start-up) and a manual run ignore the 30-minute pause; the 5-minute task obeys it
+        if ((-not $IsManual) -and (-not $AtSignIn) -and (Test-Paused)) {
+            Write-Trace 'skipped: paused after an earlier rejected login'
             return (New-Result $false 'info' 'Paused' 'The last login was rejected. Waiting before trying again.')
         }
 
@@ -153,12 +159,15 @@ function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
         if ($Tries -le 0) { $Tries = 5; if ($IsManual) { $Tries = 2 } }
         $reach = $false
         $waited = $false
+        Write-Trace ('looking for the hostel login page (up to {0} checks, 3 s apart)' -f $Tries)
         for ($i = 0; $i -lt $Tries; $i++) {
             if (Test-Portal) { $reach = $true; break }
             $waited = $true
             if ($i -lt ($Tries - 1)) { Start-Sleep -Seconds 3 }
         }
+        if ($reach) { Write-Trace ('login page reachable after {0} check(s)' -f ($i + 1)) }
         if (-not $reach) {
+            Write-Trace 'login page never became reachable (not connected to the hostel network?)'
             return (New-Result $false 'info' 'Hostel network not found' 'Cannot reach the login page. Connect to the hostel Wi-Fi first, then try again.')
         }
 
@@ -174,6 +183,7 @@ function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
 
         for ($i = 0; $i -lt 3; $i++) {
             Invoke-PortalLogin $u $p
+            Write-Trace ('login attempt {0}: answered={1} status=[{2}] message=[{3}]' -f ($i + 1), $global:Answered, $global:LastStatus, $global:LastMsg)
             if ($global:LastStatus -match '(?i)^live$') {
                 Clear-Paused
                 return (New-Result $true 'ok' 'Connected!' 'You are online.')
@@ -184,6 +194,7 @@ function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
                 if (Test-Internet) { Clear-Paused; return (New-Result $true 'ok' 'Connected!' 'You are online.') }
                 $m = $global:LastMsg
                 if (-not $m) { $m = 'The login page did not accept the login.' }
+                Write-Trace 'the portal refused the login; background retries pause for 30 minutes'
                 Set-Paused $m
                 return (New-Result $false 'bad' 'Login was rejected' "The portal said: $m")
             }
@@ -197,6 +208,7 @@ function global:Invoke-Main([bool]$IsManual, [int]$Tries = 0) {
 
 # Helper mode used by the popup: do the work, write the answer to a file, exit.
 if ($ResultFile) {
+    $global:TraceOn = $true
     $r = Invoke-Main $true
     Write-RunLog ("manual run: {0} - {1}" -f $r.title, $r.msg)
     $json = $r | ConvertTo-Json -Compress
@@ -208,9 +220,19 @@ if ($ResultFile) {
 # Quiet background mode: -Startup (at sign-in, waits up to ~75 s for the Wi-Fi) or the 5-minute / network-change task
 if (-not $Manual) {
     if ($Startup) {
-        Write-RunLog 'sign-in run started (waits up to ~75 s for the hostel network)'
-        $r = Invoke-Main $false 25
+        $global:TraceOn = $true
+        # Only one sign-in run at a time (the Startup entry and the sign-in task can both fire)
+        $mx = $null
+        $have = $true
+        try {
+            $mx = New-Object System.Threading.Mutex -ArgumentList $false, 'Local\BOSEWiFiLoginStartup'
+            try { $have = $mx.WaitOne(0) } catch { $have = $true }
+        } catch { $mx = $null }
+        if (-not $have) { Write-RunLog 'sign-in run skipped: another sign-in run is already active'; exit }
+        Write-RunLog ('sign-in run started (pid {0}); waiting up to ~75 s for the hostel network' -f $PID)
+        $r = Invoke-Main $false 25 $true
         Write-RunLog ("sign-in run finished: {0} - {1}" -f $r.title, $r.msg)
+        try { if ($mx) { $mx.ReleaseMutex() } } catch { }
     } else {
         $r = Invoke-Main $false
         if ($r.title -ne 'Already online') { Write-RunLog ("background run: {0} - {1}" -f $r.title, $r.msg) }
@@ -466,6 +488,7 @@ echo BOSE Wi-Fi Auto Login has been removed.
 $global:StartCmd = @'
 @echo off
 rem Starts BOSE Wi-Fi Auto Login at sign-in without showing a window.
+echo %date% %time%  sign-in launcher started by Windows>>"%~dp0run.log"
 start "" /min "%SystemRoot%\System32\conhost.exe" --headless powershell.exe -NoProfile -Sta -ExecutionPolicy Bypass -File "%~dp0login.ps1" -Startup
 exit
 '@
@@ -683,7 +706,7 @@ function global:Show-Done($title, $text, $showTest) {
 $global:Worker = {
     param($action, $p)
     $ErrorActionPreference = 'Stop'
-    $res = @{ ok = $true; warn = ''; error = ''; task = $false; startup = $false }
+    $res = @{ ok = $true; warn = ''; error = ''; task = $false; startup = $false; signin = $false; wifi = '' }
     try {
         $dir = $p.Dir
         $lnkPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'BOSE WiFi Login.lnk'
@@ -739,7 +762,7 @@ $global:Worker = {
     </EventTrigger>
     <TimeTrigger>
       <Repetition>
-        <Interval>PT5M</Interval>
+        <Interval>PT2M</Interval>
       </Repetition>
       <StartBoundary>2024-01-01T00:00:00</StartBoundary>
       <Enabled>true</Enabled>
@@ -776,6 +799,56 @@ $global:Worker = {
                 $res.warn = 'Windows would not allow the background reconnect task on this laptop, so auto login runs when you sign in. If you ever lose connection, use the desktop shortcut.'
             }
 
+            # A second, independent sign-in trigger (20 s after sign-in). If Windows refuses it, the Startup entry still works.
+            $hlsx = [System.Security.SecurityElement]::Escape("$hl -Startup")
+            $xml2 = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$mex</UserId>
+      <Delay>PT20S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$mex</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$cx</Command>
+      <Arguments>$hlsx</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+            try {
+                Register-ScheduledTask -TaskName ($p.TaskName + ' (sign-in)') -Xml $xml2 -Force | Out-Null
+                $res.signin = [bool](Get-ScheduledTask -TaskName ($p.TaskName + ' (sign-in)') -ErrorAction SilentlyContinue)
+            } catch { }
+
+            # Best effort: make Windows join BOSE by itself when the laptop starts (needs the BOSE profile to exist)
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $o = & netsh wlan set profileparameter name=BOSE connectionmode=auto 2>&1 | Out-String
+                $res.wifi = $o.Trim()
+            } catch { $res.wifi = 'not changed' }
+            $ErrorActionPreference = $prevEap
+
             if ($p.Shortcut) {
                 $ws = New-Object -ComObject WScript.Shell
                 $lnk = $ws.CreateShortcut($lnkPath)
@@ -789,6 +862,7 @@ $global:Worker = {
             }
         } else {
             Unregister-ScheduledTask -TaskName $p.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName ($p.TaskName + ' (sign-in)') -Confirm:$false -ErrorAction SilentlyContinue
             Remove-ItemProperty -Path $p.RunKey -Name $p.RunName -ErrorAction SilentlyContinue
             Remove-Item (Join-Path ([Environment]::GetFolderPath('Startup')) 'BOSE WiFi Auto Login.lnk') -Force -ErrorAction SilentlyContinue
             Remove-Item $lnkPath -Force -ErrorAction SilentlyContinue
@@ -857,6 +931,7 @@ function global:Finish-Work($action, $res) {
         if ($action -eq 'install') {
             $msg = 'It will now log you in automatically every time you start the laptop and whenever you connect to the hostel Wi-Fi. If you ever get disconnected, use the BOSE WiFi Login shortcut on your desktop.'
             if ($res.warn) { $msg = $msg + "`n`nNote: " + $res.warn }
+            if ($res.wifi -and ($res.wifi -notmatch '(?i)updated|success')) { $msg = $msg + "`n`nTip: connect to BOSE once and tick Connect automatically, so Windows joins it by itself when the laptop starts." }
             Show-Done 'All set!' $msg $true
         } else {
             Show-Done 'Removed' 'BOSE Wi-Fi Auto Login has been removed from this laptop.' $false
