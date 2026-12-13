@@ -38,8 +38,10 @@ Three things can start a login, and they are independent so that one failing doe
 | Trigger | How | Behaviour |
 |---|---|---|
 | Windows sign-in | A shortcut named **BOSE WiFi Auto Login** in your Startup folder, plus a scheduled task that fires 20 seconds after sign-in | Waits up to about 75 seconds for the hostel network to come up, then logs in. Only one of the two runs at a time. |
-| Network connects | A scheduled task triggered by Windows' "network connected" event | Logs in if you are offline and the login page is reachable. |
+| Wake from sleep, Wi-Fi or network connects | The same scheduled task, triggered by Windows' "resumed from sleep", "Wi-Fi connected" and "network connected" events | Logs in if you are offline and the login page is reachable. Waits up to about 30 seconds for the Wi-Fi to finish reconnecting. |
 | Every 2 minutes | The same scheduled task | Catches the portal logging you out later. Does nothing when you are already online. |
+
+A laptop that wakes from sleep does not sign in to Windows again, so the Startup entry does not run then. The scheduled task covers that case.
 
 Each run first checks whether the internet already works. If it does, it stops immediately. If it does not, it checks that the hostel login page is reachable (this works for Wi-Fi and for a cable), sends your login, and confirms that the internet works afterwards.
 
@@ -56,6 +58,7 @@ The installer also tries to tell Windows to join the **BOSE** network automatica
 | Encrypted credentials | `creds.xml` |
 | Start-up launcher | `BOSE WiFi Auto Login.cmd` |
 | Run history | `run.log` (kept small automatically) |
+| Most recent background run | `last-run.txt` (one line, overwritten each time) |
 | Rejection pause marker | `paused.txt` (only exists after a rejected login) |
 | Uninstaller | `Uninstall.bat` |
 | Start-up shortcut | `shell:startup`, named `BOSE WiFi Auto Login.lnk` |
@@ -73,7 +76,9 @@ The installer also tries to tell Windows to join the **BOSE** network automatica
 
 ## Troubleshooting
 
-Open PowerShell and run these to see what happened.
+The easiest way to find out what is going on: run `BOSE-WiFi-Setup.bat` and press **Check my setup**. It builds a report (start-up entry, the scheduled tasks and when they last ran, the Wi-Fi profile, whether the login page is reachable right now, and the recent log lines), copies it to the clipboard and opens it in Notepad. Paste it when you ask for help.
+
+To look yourself, open PowerShell and run these.
 
 What the login script did at the last start-ups:
 
@@ -98,6 +103,8 @@ Whether Windows lists the start-up entry:
 ```powershell
 Get-CimInstance Win32_StartupCommand | Where-Object { $_.Name -like '*BOSE*' -or $_.Command -like '*BOSE*' } | Format-List Name, Command, Location
 ```
+
+`last-run.txt` holds a single line with the time and result of the most recent background run. If its time is old, the scheduled task is not running.
 
 How to read `run.log`:
 
